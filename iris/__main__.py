@@ -80,6 +80,11 @@ from iris.planning.discovery_json import (
     catalog_json_document,
     requirements_json_document,
 )
+from iris.planning.initial_readiness import (
+    inspect_initial_readiness,
+    readiness_json_document,
+    show_initial_readiness,
+)
 from iris.planning.models import _constraint_conflicts
 from iris.planning.public_json import planning_json_document
 from iris.planning.strategy_manifest import (
@@ -907,6 +912,7 @@ def _run_explicit_planning(
     json_format: bool = False,
     context_items: tuple[SubmittedContextItem, ...] | None = None,
     context_engine: ContextEngine | None = None,
+    inspect_start: bool = False,
 ) -> None:
     """Build one traceable request, evaluate once, render, then stop."""
 
@@ -969,8 +975,13 @@ def _run_explicit_planning(
         )
         if selected is not None:
             _validated_selected_result(result, planning_request, selected)
+        if inspect_start and selected is None:
+            _validated_objective_result(
+                result, planning_request, manifest or built_in_manifest()
+            )
+        readiness = inspect_initial_readiness(result) if inspect_start else None
         if json_format:
-            if selected is None:
+            if selected is None and not inspect_start:
                 _validated_objective_result(
                     result, planning_request, manifest or built_in_manifest()
                 )
@@ -982,14 +993,23 @@ def _run_explicit_planning(
             )
             if type(json_text) is not str:
                 raise ValueError("JSON serializer returned a non-string")
+            if inspect_start:
+                json_text = readiness_json_document(
+                    json_text, planning_request, result, readiness
+                )
     except ValueError as exc:
         raise SystemExit(
             "Planificación no disponible: contrato de planificación inválido."
         ) from exc
     except Exception as exc:
-        if not json_format:
+        if not json_format and not inspect_start:
             raise
-        raise SystemExit("Planificación no disponible: salida JSON inválida.") from exc
+        diagnostic = (
+            "Planificación no disponible: inspección inicial inválida."
+            if inspect_start
+            else "Planificación no disponible: salida JSON inválida."
+        )
+        raise SystemExit(diagnostic) from exc
     if json_text is not None:
         output_fn(json_text)
         return
@@ -999,6 +1019,13 @@ def _run_explicit_planning(
             + _safe_terminal_text(selected.strategy_id, allow_newline=False)
         )
     _show_planning_result(planning_request, result, output_fn)
+    if inspect_start:
+        show_initial_readiness(
+            result,
+            readiness,
+            output_fn,
+            lambda value: _safe_terminal_text(value, allow_newline=False),
+        )
 
 
 def entrypoint(
@@ -1063,6 +1090,12 @@ def entrypoint(
         const=True,
         help="leer contexto JSON explícito para una estrategia que declare requisitos",
     )
+    planning.add_argument(
+        "--inspeccionar-inicio",
+        action="append_const",
+        const=True,
+        help="inspeccionar el PlanRun inicial sin ejecutar pasos",
+    )
     parsed = parser.parse_args(arguments)
     if parsed.command == "planificar":
         if parsed.objetivo is not None and len(parsed.objetivo) != 1:
@@ -1081,6 +1114,11 @@ def entrypoint(
                 parser.error("especifica --contexto-stdin una sola vez")
             if parsed.estrategia is None or parsed.formato is None:
                 parser.error("--contexto-stdin requiere --estrategia y --formato json")
+        if parsed.inspeccionar_inicio is not None:
+            if len(parsed.inspeccionar_inicio) != 1:
+                parser.error("especifica --inspeccionar-inicio una sola vez")
+            if parsed.listar is not None or parsed.requisitos is not None:
+                parser.error("--inspeccionar-inicio requiere --objetivo o --estrategia")
         try:
             manifest = planning_manifest or built_in_manifest()
             manifest = StrategyManifest(manifest.entries)
@@ -1166,6 +1204,7 @@ def entrypoint(
             json_format=parsed.formato is not None,
             context_items=context_items,
             context_engine=planning_context_engine,
+            inspect_start=parsed.inspeccionar_inicio is not None,
         )
         return
     if parsed.command == "chat":

@@ -262,6 +262,21 @@ print(document["planning_result"]["status"])
 The JSON plan remains conceptual: neither IRIS nor a downstream consumer
 receives execution permission from this output.
 
+To inspect the initial readiness of a conceptual Plan explicitly, add
+`--inspeccionar-inicio` to `planificar --objetivo ...` or
+`planificar --estrategia ID`. The text output shows the ephemeral PlanRun
+identity and revision, each step's availability and pending dependencies, the
+Run condition, and one Control decision. With `--formato json`, the new
+`planning_initial_readiness` document version `1.0` contains exactly
+`document_type`, `format_version`, `planning`, and `initial_readiness`.
+`planning` is the existing Planning JSON document. `initial_readiness` contains
+the canonical `plan_run`, `run_condition`, `step_availability`, and
+`control_decision` representations when a Plan was created; it is `null` for
+valid Planning abstentions. The flag is unavailable with `--listar` and
+`--requisitos`. READY or STEP_SELECTED describes an initial decision only;
+the inspection creates no active step, execution authorization, persistent Run,
+or completed task.
+
 For a **registered strategy that declares context requirements**, a caller may
 submit one bounded JSON document through standard input with
 `iris planificar --estrategia ID --contexto-stdin --formato json`. All three
