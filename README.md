@@ -171,8 +171,8 @@ future human work;
 IRIS executes none of them. An unregistered objective receives a truthful
 "no registered strategy" response, not a fabricated plan or a claim that the
 task is impossible. Matching ignores case and normalizes whitespace but does
-not infer synonyms. The command neither contacts Ollama nor retrieves personal
-context, files, assignments, or calendar details. It is not personalized
+not infer synonyms. Ordinary conceptual Planning neither contacts Ollama nor
+retrieves personal context, files, assignments, or calendar details. It is not personalized
 academic planning, autonomous tutoring, scheduling, or general-purpose
 planning. WP075 introduced the original study template; WP081 adds the two
 bounded manual-review preparation templates.
@@ -181,7 +181,7 @@ objective. `--estrategia estudio` selects that exact ID and derives the Goal
 objective from its registered rule; the originating Request records the literal
 ID rather than pretending the user typed the objective. These modes remain
 explicit and mutually exclusive with `--objetivo`. All results are conceptual;
-selection does not execute steps, use a model, or create a PlanRun.
+selection by itself does not execute steps, use a model, or create a PlanRun.
 `--requisitos` displays the selected registered rule's context requirements
 without invoking Planning. All three production rules require no context. When a
 Planning result lacks required context, IRIS lists the missing kind, key and
@@ -276,6 +276,39 @@ valid Planning abstentions. The flag is unavailable with `--listar` and
 `--requisitos`. READY or STEP_SELECTED describes an initial decision only;
 the inspection creates no active step, execution authorization, persistent Run,
 or completed task.
+
+To prepare the first conceptual study step with a person, run:
+
+```powershell
+python -m iris planificar --estrategia estudio --guiar-inicio
+# or: iris planificar --estrategia estudio --guiar-inicio
+```
+
+After validating the canonical initial PlanRun and Control selection of READY
+step `a`, IRIS asks for a study topic (up to 160 characters) and desired learning
+outcome (up to 240 characters). For example, enter `Integrales por sustitución`
+and `Reconocer cuándo sustituir y resolver un ejercicio básico`. IRIS then
+shows the canonical step, both supplied fields and a concrete activity for
+delimiting the topic and checking the desired result. This deterministic guide
+works without Ollama. It neither records PlanRun progress nor completes the
+step; steps `b`–`d` are not started.
+
+Optional local model guidance requires an explicit model and a second approval:
+
+```powershell
+iris planificar --estrategia estudio --guiar-inicio --asistencia-ia --modelo qwen3:8b
+```
+
+IRIS first shows the complete deterministic preparation. It then displays the
+configured Ollama provider, model and exact proposed message, including the two
+supplied fields. Only an explicit `si` sends that message to the configured
+Ollama service. No Memory, conversation history or unrelated context is
+attached. Declining disclosure or an unavailable model leaves the deterministic
+preparation available. Model text is labeled as unverified guidance; it cannot
+change Control, authorize execution or mark a step complete. The guide is
+ephemeral and creates no persistent study session. `--guiar-inicio` is limited
+to `--estrategia estudio`, text output and the canonical selected step `a`; it
+cannot be combined with the inspection, JSON or context-stdin modifiers.
 
 For a **registered strategy that declares context requirements**, a caller may
 submit one bounded JSON document through standard input with
