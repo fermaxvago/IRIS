@@ -68,6 +68,7 @@ from iris.planning import (
     PlanningRequest,
     PlanningResult,
     PlanningStatus,
+    PlanStep,
 )
 from iris.planning.context_stdin import (
     ContextInputError,
@@ -80,6 +81,7 @@ from iris.planning.discovery_json import (
     catalog_json_document,
     requirements_json_document,
 )
+from iris.planning.guided_study import guide_study_step, validated_study_selection
 from iris.planning.initial_readiness import (
     inspect_initial_readiness,
     readiness_json_document,
@@ -716,6 +718,17 @@ def _planning_objective(value: str) -> str:
     return objective
 
 
+def _planning_model_id(value: str) -> str:
+    if (
+        not value
+        or value != value.strip()
+        or len(value) > 160
+        or any(unicodedata.category(character).startswith("C") for character in value)
+    ):
+        raise argparse.ArgumentTypeError("identificador de modelo inválido")
+    return value
+
+
 def _validated_planning_result(
     value: object, request: PlanningRequest
 ) -> PlanningResult:
@@ -913,12 +926,17 @@ def _run_explicit_planning(
     context_items: tuple[SubmittedContextItem, ...] | None = None,
     context_engine: ContextEngine | None = None,
     inspect_start: bool = False,
+    guide_start: bool = False,
+    guided_model_id: str | None = None,
+    input_fn: Callable[[str], str] = input,
+    guided_runtime_factory: Callable[[], IntelligenceRuntime] | None = None,
 ) -> None:
     """Build one traceable request, evaluate once, render, then stop."""
 
     now = clock or (lambda: datetime.now(UTC))
     new_id = id_factory or (lambda: uuid4().hex)
     json_text: str | None = None
+    guided_step: PlanStep | None = None
     try:
         request_id, goal_id, planning_request_id = (
             new_id(),
@@ -979,7 +997,13 @@ def _run_explicit_planning(
             _validated_objective_result(
                 result, planning_request, manifest or built_in_manifest()
             )
-        readiness = inspect_initial_readiness(result) if inspect_start else None
+        readiness = (
+            inspect_initial_readiness(result) if inspect_start or guide_start else None
+        )
+        if guide_start:
+            if selected is None:
+                raise ValueError("guided study requires a selected strategy")
+            guided_step = validated_study_selection(selected, result, readiness)
         if json_format:
             if selected is None and not inspect_start:
                 _validated_objective_result(
@@ -1002,14 +1026,25 @@ def _run_explicit_planning(
             "Planificación no disponible: contrato de planificación inválido."
         ) from exc
     except Exception as exc:
-        if not json_format and not inspect_start:
+        if not json_format and not inspect_start and not guide_start:
             raise
         diagnostic = (
             "Planificación no disponible: inspección inicial inválida."
-            if inspect_start
+            if inspect_start or guide_start
             else "Planificación no disponible: salida JSON inválida."
         )
         raise SystemExit(diagnostic) from exc
+    if guide_start:
+        assert guided_step is not None
+        guide_study_step(
+            guided_step,
+            input_fn=input_fn,
+            output_fn=output_fn,
+            safe_text=lambda value: _safe_terminal_text(value, allow_newline=True),
+            model_id=guided_model_id,
+            runtime_factory=guided_runtime_factory,
+        )
+        return
     if json_text is not None:
         output_fn(json_text)
         return
@@ -1039,6 +1074,7 @@ def entrypoint(
     planning_manifest: StrategyManifest | None = None,
     planning_context_stream: BinaryIO | None = None,
     planning_context_engine: ContextEngine | None = None,
+    guided_runtime_factory: Callable[[], IntelligenceRuntime] | None = None,
 ) -> None:
     """Parse explicit commands while preserving bare legacy IRIS."""
 
@@ -1096,8 +1132,46 @@ def entrypoint(
         const=True,
         help="inspeccionar el PlanRun inicial sin ejecutar pasos",
     )
+    planning.add_argument(
+        "--guiar-inicio",
+        action="append_const",
+        const=True,
+        help="preparar el primer paso conceptual de estudio sin registrar progreso",
+    )
+    planning.add_argument(
+        "--asistencia-ia",
+        action="append_const",
+        const=True,
+        help="solicitar una sugerencia local tras aprobar el mensaje exacto",
+    )
+    planning.add_argument(
+        "--modelo",
+        action="append",
+        type=_planning_model_id,
+        help="modelo Ollama explícito para --asistencia-ia",
+    )
     parsed = parser.parse_args(arguments)
     if parsed.command == "planificar":
+        if parsed.guiar_inicio is not None:
+            if len(parsed.guiar_inicio) != 1:
+                parser.error("especifica --guiar-inicio una sola vez")
+            if (
+                parsed.estrategia is None
+                or parsed.objetivo is not None
+                or parsed.listar is not None
+                or parsed.requisitos is not None
+                or parsed.inspeccionar_inicio is not None
+                or parsed.formato is not None
+                or parsed.contexto_stdin is not None
+            ):
+                parser.error("--guiar-inicio requiere solo --estrategia estudio")
+        if parsed.asistencia_ia is not None:
+            if len(parsed.asistencia_ia) != 1 or parsed.guiar_inicio is None:
+                parser.error("--asistencia-ia requiere --guiar-inicio una sola vez")
+            if parsed.modelo is None or len(parsed.modelo) != 1:
+                parser.error("--asistencia-ia requiere exactamente un --modelo")
+        elif parsed.modelo is not None:
+            parser.error("--modelo requiere --asistencia-ia")
         if parsed.objetivo is not None and len(parsed.objetivo) != 1:
             parser.error("especifica exactamente un --objetivo")
         if parsed.listar is not None and len(parsed.listar) != 1:
@@ -1170,6 +1244,8 @@ def entrypoint(
             selected = manifest.resolve(parsed.estrategia[0])
             if selected is None:
                 parser.error("identificador de estrategia no registrado")
+            if parsed.guiar_inicio is not None and selected.strategy_id != "estudio":
+                parser.error("--guiar-inicio solo admite la estrategia estudio")
         context_items = None
         if parsed.contexto_stdin is not None:
             if selected is None or not selected.rule.required_context:
@@ -1205,6 +1281,11 @@ def entrypoint(
             context_items=context_items,
             context_engine=planning_context_engine,
             inspect_start=parsed.inspeccionar_inicio is not None,
+            guide_start=parsed.guiar_inicio is not None,
+            guided_model_id=parsed.modelo[0] if parsed.modelo is not None else None,
+            input_fn=input_fn,
+            guided_runtime_factory=guided_runtime_factory
+            or (lambda: IntelligenceRuntime(ProviderRegistry([OllamaProvider()]))),
         )
         return
     if parsed.command == "chat":
