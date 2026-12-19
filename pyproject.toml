@@ -23,6 +23,9 @@ dev = [
 [project.scripts]
 iris = "iris.__main__:entrypoint"
 
+[project.gui-scripts]
+iris-desktop = "iris.desktop:main"
+
 [tool.setuptools.packages.find]
 include = ["iris*"]
 

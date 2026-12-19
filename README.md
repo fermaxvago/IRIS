@@ -9,6 +9,7 @@ generates text only and does not authorize actions.
 IRIS 0.1 currently provides:
 
 - a local interactive terminal interface;
+- a Windows desktop chat window with explicit model selection;
 - `estado`, `ayuda`, and `salir` commands;
 - best-effort host information for CPU, memory, disk, battery, operating system,
   Python version, device name, and time;
@@ -67,7 +68,7 @@ These components have different entry points and evidence:
 | Capability | Current access | Evidence and boundary |
 | --- | --- | --- |
 | System status | `estado` in the terminal; consent-gated CPU/RAM consultation and comparison in `chat` | Production CLI paths and controlled tests; a reading is not permission to disclose it to a model. |
-| Local conversation | `chat --model` or `chat --select`, with an installed Ollama model | Production CLI path and mocked provider tests; physical inference requires a running local service and compatible model. |
+| Local conversation | Windows desktop, `chat --model` or `chat --select` | The interfaces share the conversation runtime. Physical inference requires a running Ollama service and a compatible installed model. |
 | Conceptual Planning | `planificar` with an explicit objective or registered strategy | Production CLI and installed-entry tests; three built-in strategies produce proposed steps, not completed work. |
 | PlanRun control and execution composition | Internal caller-driven Python interfaces | Source and controlled tests establish bounded decisions and single-step mechanisms; the conversational CLI does not create PlanRuns or execute plans. |
 | Memory and Context | Internal services and explicit caller inputs | Source and controlled tests establish their contracts; chat history and submitted Planning context are not persistent Memory. |
@@ -123,6 +124,48 @@ Dependencies are declared in `pyproject.toml`; no manual installation of
 `psutil` is required.
 
 ## Run IRIS
+
+### Windows desktop conversation
+
+Double-click **IRIS.exe** in the Windows bundle, or **iris-desktop.exe**
+in the installed environment's `Scripts` folder. The latter requires Python
+with Tcl/Tk. Neither launcher requires a terminal. The window checks Ollama
+at the existing local endpoint. If unavailable, start Ollama and choose
+**Actualizar**. Choose a compatible installed model under **Modelo**. IRIS
+does not install, benchmark, or switch models automatically. Compatibility
+does not predict answer quality or speed. There is no required GPU or model family.
+
+Press Enter to send, Shift+Enter for a new line, and Tab to navigate.
+While waiting for the complete response, the pending message stays in the
+editor. A failure leaves it there for manual correction or resubmission.
+Only confirmed pairs appear in the transcript. Changing models starts a fresh
+session. **Reiniciar sesión** clears the draft and conversation.
+
+Ollama receives the message and bounded recent turns, even with continuity
+off. **Continuidad** starts off and controls permission to retire older pairs
+on a successful turn. Declining keeps them. IRIS reports how many pairs were
+removed. Limits are 2,000 input characters, eight previous turns, 6,000
+conversation characters and 256 requested output tokens. No streaming,
+automatic retries or extra context. Closing discards this window's session
+without waiting for the provider. A submitted request may still finish there.
+IRIS does not save the chat to disk. Model text cannot trigger commands,
+resource observations or tools in this interface.
+
+#### Build the Windows folder
+
+From a clean checkout on Windows x64 with CPython 3.13 and Tcl/Tk, build
+in a separate environment using the pinned packaging tools. Keep the whole
+`dist\IRIS` folder together, including `_internal`. Only the build needs
+PyInstaller. Ollama and models are installed separately.
+
+```powershell
+py -3.13 -m venv .venv
+.venv\Scripts\python.exe -m pip install -r packaging/windows-requirements.txt
+.venv\Scripts\python.exe -m pip install --no-build-isolation .
+.venv\Scripts\python.exe -m PyInstaller --clean --onedir --windowed --name IRIS --specpath build --paths . iris/desktop.py
+```
+
+### Terminal
 
 From the repository root:
 
