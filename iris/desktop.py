@@ -6,9 +6,16 @@ import tkinter as tk
 import unicodedata
 from tkinter import messagebox, ttk
 
-from iris.desktop_chat import DesktopChat, Notice
-from iris.intelligence import MAX_USER_CHARACTERS, ConversationRole
+from iris.capabilities import SystemResourceObservation
+from iris.desktop_chat import DesktopChat, Notice, ResourcePhase
+from iris.intelligence import (
+    MAX_USER_CHARACTERS,
+    ContextDisclosureProposal,
+    ConversationRole,
+    ModelUnavailableError,
+)
 from iris.intelligence.providers import OllamaProvider
+from iris.intelligence.resource_intent import ResourceIntent
 
 INK = "#14283d"
 TEAL = "#006d66"
@@ -25,6 +32,78 @@ def _display(value: str) -> str:
         else c
         for c in value
     )
+
+
+def _reading_text(reading: SystemResourceObservation) -> str:
+    def metric(name: str, value: float | None, unit: str) -> str:
+        if name in reading.invalid_fields:
+            return "dato inválido"
+        return "no disponible" if value is None else f"{value} {unit}"
+
+    return (
+        f"CPU  {metric('cpu_percent', reading.cpu_percent, '%')}     "
+        f"RAM usada  {metric('ram_used_gb', reading.ram_used_gb, 'GiB')}     "
+        f"Total  {metric('ram_total_gb', reading.ram_total_gb, 'GiB')}\n"
+        f"system.status  ·  {'Completa' if reading.complete else 'Parcial'}  ·  "
+        f"{reading.captured_at.isoformat()} UTC"
+    )
+
+
+def _disclosure_dialog(root: tk.Tk, proposal: ContextDisclosureProposal) -> bool:
+    """Keep the destination and consent controls outside the scrollable data."""
+    dialog = tk.Toplevel(root)
+    dialog.title("Explicar la lectura local")
+    dialog.transient(root)
+    frame = ttk.Frame(dialog, padding=16)
+    frame.pack(fill="both", expand=True)
+    frame.columnconfigure(0, weight=1)
+    frame.rowconfigure(1, weight=1)
+    ttk.Label(
+        frame,
+        text=f"Enviar una vez a {proposal.provider_id}  ·  {proposal.model_id}",
+        font=(FONT, 11, "bold"),
+        wraplength=500,
+    ).grid(row=0, column=0, sticky="w")
+    view = tk.Text(
+        frame, width=62, height=15, font=(FONT, 10), wrap="char", padx=10, pady=8
+    )
+    view.grid(row=1, column=0, sticky="nsew", pady=10)
+    scroll = ttk.Scrollbar(frame, command=view.yview)
+    scroll.grid(row=1, column=1, sticky="ns", pady=10)
+    view.configure(yscrollcommand=scroll.set)
+    view.insert("end", "Pregunta y datos exactos de este turno\n\n")
+    view.insert("end", proposal.content + proposal.payload.section)
+    if proposal.window.history:
+        view.insert("end", "\n\nHistorial que también recibirá el modelo\n")
+        for message in proposal.window.history:
+            view.insert(
+                "end", f"\n{message.role.value} · {_display(message.content)}\n"
+            )
+    view.configure(state="disabled")
+    ttk.Label(
+        frame,
+        text="La respuesta puede repetir datos de la lectura en el historial temporal.",
+        wraplength=500,
+    ).grid(row=2, column=0, sticky="w")
+    actions = ttk.Frame(frame)
+    actions.grid(row=3, column=0, sticky="e", pady=(12, 0))
+    approved = False
+
+    def approve() -> None:
+        nonlocal approved
+        approved = True
+        dialog.destroy()
+
+    deny = ttk.Button(actions, text="No enviar", command=dialog.destroy)
+    deny.pack(side="left", padx=10)
+    ttk.Button(
+        actions, text="Autorizar envío", command=approve, style="Send.TButton"
+    ).pack(side="left")
+    dialog.bind("<Escape>", lambda event: dialog.destroy())
+    dialog.grab_set()
+    deny.focus_set()
+    root.wait_window(dialog)
+    return approved
 
 
 def _style(root: tk.Tk) -> None:
@@ -168,6 +247,20 @@ class Window:
         )
         self.progress = ttk.Progressbar(card, length=1)
         self.progress.grid(row=1, column=0, columnspan=2, sticky="ew")
+        self.local = ttk.Frame(card, padding=10)
+        self.local.grid(row=2, column=0, columnspan=2, sticky="ew")
+        self.local.columnconfigure(0, weight=1)
+        self.metrics = ttk.Label(self.local, foreground=INK)
+        self.metrics.grid(row=0, column=0, sticky="ew")
+        self.metrics.bind(
+            "<Configure>",
+            lambda e: self.metrics.configure(wraplength=max(e.width - 8, 100)),
+        )
+        self.explain = ttk.Button(
+            self.local, text="Pedir explicación…", command=self._explain
+        )
+        self.explain.grid(row=0, column=1, padx=(8, 0))
+        self.local.grid_remove()
 
         panel = ttk.Frame(root, padding=(22, 10, 22, 14))
         panel.grid(row=3, column=0, sticky="ew")
@@ -208,7 +301,7 @@ class Window:
         ).grid(row=2, column=0, sticky="w", pady=(6, 0))
         privacy = ttk.Label(
             panel,
-            text="Ollama recibe tu mensaje y los turnos recientes de esta sesión. IRIS no guarda el chat en disco.",
+            text="El chat envía a Ollama tu mensaje y turnos recientes. La consulta local de CPU y RAM requiere permiso y se comparte solo con otra aprobación.",
         )
         privacy.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(6, 0))
         privacy.bind(
@@ -244,6 +337,13 @@ class Window:
             foreground="#a13529" if length > MAX_USER_CHARACTERS else MUTED,
         )
         self.editor.edit_modified(False)
+        self._enable_send()
+
+    def _enable_send(self) -> None:
+        enabled = not self.chat.busy and (
+            self.chat.can_send or bool(self.editor.get("1.0", "end-1c").strip())
+        )
+        self.send.configure(state="normal" if enabled else "disabled")
 
     def _render(self) -> None:
         box = self.transcript
@@ -254,9 +354,8 @@ class Window:
             box.insert("end", "¿En qué te puedo ayudar?\n", "welcome")
             box.insert(
                 "end",
-                "Escribe una pregunta para comenzar."
-                if session
-                else "Selecciona un modelo de Ollama para empezar.",
+                "Prueba «Revisa mi CPU y RAM» para una lectura local sin modelo. "
+                "Para conversar, selecciona un modelo de Ollama.",
                 "hint",
             )
         else:
@@ -280,19 +379,35 @@ class Window:
         )
         self.model.set(session.model_id if session else "Selecciona un modelo")
         self.refresh.configure(state="disabled" if busy else "normal")
-        self.reset.configure(state="disabled" if busy or not session else "normal")
+        self.reset.configure(
+            state="disabled" if busy or not (session or self.chat.reading) else "normal"
+        )
         self.policy.configure(
             text="Continuidad: sí"
             if session and session.continuity_enabled
             else "Continuidad: no",
             state="disabled" if busy or not session else "normal",
         )
-        self.editor.configure(state="normal" if self.chat.can_send else "disabled")
-        self.send.configure(state="normal" if self.chat.can_send else "disabled")
+        self.editor.configure(state="disabled" if busy else "normal")
+        self._enable_send()
+        if self.chat.reading:
+            self.metrics.configure(text=_reading_text(self.chat.reading))
+            self.local.grid()
+            if self.chat.phase is ResourcePhase.COMPLETE and self.chat.can_send:
+                self.explain.grid()
+            else:
+                self.explain.grid_remove()
+        else:
+            self.metrics.configure(text="")
+            self.local.grid_remove()
 
     def _wait(self, sending: bool) -> None:
         self._update(
-            "Generando respuesta… Mensaje sin confirmar."
+            "Consultando CPU y RAM…"
+            if self.chat.phase is ResourcePhase.OBSERVING
+            else "Generando explicación…"
+            if self.chat.phase is ResourcePhase.EXPLAINING
+            else "Generando respuesta… Mensaje sin confirmar."
             if sending
             else "Comprobando Ollama…"
         )
@@ -308,13 +423,18 @@ class Window:
         self._timer = None
         self.progress.stop()
         self.progress.configure(mode="determinate", value=0)
-        if sending and notice.error:
+        if notice.phase is ResourcePhase.EXPLANATION_FAILED:
+            notice = Notice("Explicación sin confirmar. " + notice.text, True)
+        elif notice.phase is ResourcePhase.EXPLAINED:
+            notice = Notice("Explicación del modelo. " + notice.text)
+            self._render()
+        elif sending and notice.error and notice.phase is None:
             notice = Notice("Mensaje sin confirmar. " + notice.text, True)
         self._update(notice.text, notice.error)
         if sending and not notice.error:
             self.editor.delete("1.0", "end")
             self._render()
-        if self.chat.can_send:
+        if self.chat.can_send or not self.chat.models:
             self.editor.focus_set()
         elif self.chat.models:
             self.model.focus_set()
@@ -348,11 +468,11 @@ class Window:
         self.editor.focus_set()
 
     def _reset(self) -> None:
-        if self.chat.busy or not self.chat.session:
+        if self.chat.busy or not (self.chat.session or self.chat.reading):
             return
         if messagebox.askyesno(
             "Reiniciar sesión",
-            "¿Borrar los turnos y el borrador y desactivar la continuidad?",
+            "¿Borrar los turnos, la lectura y el borrador y desactivar la continuidad?",
             parent=self.root,
             default="no",
         ):
@@ -383,17 +503,84 @@ class Window:
         )
 
     def _send(self, event: tk.Event[tk.Text] | None = None) -> str:
-        if self.chat.can_send:
+        if not self.chat.busy and not self.chat.closed:
             try:
-                self.chat.send(self.editor.get("1.0", "end-1c"))
+                message = self.editor.get("1.0", "end-1c")
+                intent = self.chat.send(message)
+            except ModelUnavailableError:
+                self._update(
+                    "Selecciona un modelo para conversar. Puedes pedir «Revisa mi CPU y RAM» sin modelo.",
+                    True,
+                )
             except ValueError:
                 self._update(
                     f"Escribe un mensaje de hasta {MAX_USER_CHARACTERS} caracteres.",
                     True,
                 )
             else:
+                if intent in (
+                    ResourceIntent.AMBIGUOUS,
+                    ResourceIntent.CLARIFY_LOCAL_RESOURCE,
+                ):
+                    self._update(
+                        "¿Quieres una medición local? Escribe «Revisa mi CPU y RAM» o reformula tu pregunta."
+                    )
+                    return "break"
+                if intent is ResourceIntent.MATCH:
+                    self._update("Esperando permiso para una lectura local.")
+                    approved = messagebox.askyesno(
+                        "Consulta local de CPU y RAM",
+                        "¿Permites una sola lectura de CPU y RAM de este equipo?\n\n"
+                        "system.status consulta el estado general del equipo en modo de solo lectura. "
+                        "IRIS mostrará CPU, RAM y hora de captura. No se enviará nada a Ollama.",
+                        parent=self.root,
+                        default="no",
+                    )
+                    if self.chat.closed:
+                        return "break"
+                    self.chat.observation_consent(approved)
+                    if self.chat.phase is ResourcePhase.OBSERVATION_FAILED:
+                        self._update("No se pudo iniciar la consulta local.", True)
+                        return "break"
+                    if self.chat.phase is ResourcePhase.DENIED:
+                        self._update(
+                            "Consulta denegada. No se realizó ninguna lectura."
+                        )
+                        return "break"
                 self._wait(True)
         return "break"
+
+    def _explain(self) -> None:
+        if self.chat.busy or self.chat.phase is not ResourcePhase.COMPLETE:
+            return
+        try:
+            proposal = self.chat.preview()
+        except Exception:
+            self._update(
+                "No se puede preparar el envío. Revisa el límite de contexto y la vigencia de la lectura.",
+                True,
+            )
+            return
+        self._update("Esperando autorización para enviar la lectura.")
+        if _display(proposal.content) != proposal.content:
+            self.chat.disclosure_consent(proposal, False)
+            self._update(
+                "La pregunta contiene caracteres que impiden mostrar el envío exacto.",
+                True,
+            )
+            return
+        approved = _disclosure_dialog(self.root, proposal)
+        if self.chat.closed:
+            return
+        try:
+            self.chat.disclosure_consent(proposal, approved)
+        except ValueError:
+            self._update("La propuesta ya no corresponde a la sesión.", True)
+            return
+        if not approved:
+            self._update("Envío rechazado. La lectura permanece local.")
+        else:
+            self._wait(False)
 
     def close(self) -> None:
         self.chat.close()

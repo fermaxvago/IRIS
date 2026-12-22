@@ -78,6 +78,16 @@ class ConversationalSystemAwareness:
             raise TypeError("session must be ConversationSession")
         if not isinstance(question, str) or not question.strip():
             raise ValueError("resource question must be nonblank")
+        observation = self.observe()
+        proposal = (
+            self.propose(session, question, observation)
+            if observation.complete
+            else None
+        )
+        return ResourceConsultation(observation, proposal)
+
+    def observe(self) -> SystemResourceObservation:
+        """Capture one validated local reading without requiring a model session."""
         result = self._capabilities.execute(
             SYSTEM_STATUS_CAPABILITY_ID,
             CapabilityInput(payload={"output_mode": "structured"}),
@@ -93,8 +103,17 @@ class ConversationalSystemAwareness:
                 raise ValueError("noncanonical observation")
         except (TypeError, ValueError) as exc:
             raise SystemAwarenessError("malformed system.status observation") from exc
-        if not observation.complete:
-            return ResourceConsultation(observation, None)
+        return observation
+
+    def propose(
+        self,
+        session: ConversationSession,
+        question: str,
+        observation: SystemResourceObservation,
+    ) -> ContextDisclosureProposal:
+        """Prepare disclosure for a complete capture without repeating the read."""
+        if replace(observation) != observation or not observation.complete:
+            raise SystemAwarenessError("invalid or incomplete observation")
         assert observation.cpu_percent is not None
         assert observation.ram_used_gb is not None
         assert observation.ram_total_gb is not None
@@ -153,15 +172,14 @@ class ConversationalSystemAwareness:
             != {candidate.candidate_id: candidate.to_item() for candidate in candidates}
         ):
             raise SystemAwarenessError("resource context is incomplete or unresolved")
-        proposal = self._binder.propose(
+        return self._binder.propose(
             session, snapshot, subject=subject, content=question
         )
-        return ResourceConsultation(observation, proposal)
 
     def send_approved(
         self, session: ConversationSession, proposal: ContextDisclosureProposal
     ) -> IntelligenceResult:
-        """Called only after the trusted CLI obtains explicit human acceptance."""
+        """Called only after the trusted interface obtains explicit human acceptance."""
 
         approval = self._binder.approve(
             proposal,
