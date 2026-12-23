@@ -1,5 +1,6 @@
 """WP086: only explicit human inputs can offer one local observation."""
 
+import json
 import sys
 import threading
 import time
@@ -24,10 +25,15 @@ from iris.intelligence import (
     ConversationLimitError,
     IntelligenceStatus,
 )
+from iris.intelligence.providers import OllamaProvider
 from iris.intelligence.resource_intent import ResourceIntent
 from iris.intelligence.system_awareness import ConversationalSystemAwareness
 
 QUESTION = "¿Puedes revisar mi CPU y RAM?"
+EXPLANATION = (
+    QUESTION + "\nInterpreta la lectura en una frase de hasta 30 palabras. "
+    "Limita la respuesta a los datos medidos."
+)
 NOW = datetime(2026, 12, 19, 16, tzinfo=UTC)
 
 
@@ -38,8 +44,8 @@ class LocalProvider(Provider):
 
 
 class Fixture:
-    def __init__(self, *, selected=True):
-        self.provider = LocalProvider()
+    def __init__(self, *, selected=True, provider=None):
+        self.provider = LocalProvider() if provider is None else provider
         self.now = NOW
         self.calls = []
         self.metrics = {"cpu_percent": 19.5, "ram_used_gb": 5, "ram_total_gb": 16}
@@ -188,7 +194,7 @@ def test_disclosure_bound_to_exact_turn_and_consumed_once():
     proposal = chat.preview()
     assert proposal.window.history == before
     assert proposal.provider_id == f.provider.provider_id and proposal.model_id == "uno"
-    assert proposal.content == QUESTION
+    assert proposal.content == EXPLANATION
     assert len(f.provider.calls) == 1 and chat.session.messages == before
     assert chat.phase is ResourcePhase.ASK_DISCLOSURE
     for action in (
@@ -204,7 +210,8 @@ def test_disclosure_bound_to_exact_turn_and_consumed_once():
     assert chat.phase is ResourcePhase.EXPLAINING
     assert finish(chat).phase is ResourcePhase.EXPLAINED
     request = f.provider.calls[-1]
-    assert request.messages[:-1] == before and request.messages[-1].content == QUESTION
+    assert request.messages[:-1] == before
+    assert request.messages[-1].content == proposal.content
     assert request.context.section == proposal.payload.section
     assert request.context.item_ids == proposal.item_ids
     assert chat.session.completed_turns == 2
@@ -214,6 +221,83 @@ def test_disclosure_bound_to_exact_turn_and_consumed_once():
     finish(chat)
     assert len(f.calls) == 1 and len(f.provider.calls) == 3
     assert f.provider.calls[-1].context is None
+
+
+@pytest.mark.parametrize(
+    "reason,count,diagnostic",
+    [
+        ("stop", 32, None),
+        ("length", 256, "límite de 256 tokens"),
+        ("length", None, "incompleta"),
+        ("length", 255, "incompleta"),
+        ("length", 257, "incompleta"),
+        ("other", 256, "incompleta"),
+        ("length", "256", "inválida"),
+    ],
+)
+def test_ollama_explanation_commits_only_complete_approved_turns(
+    reason, count, diagnostic
+):
+    calls = []
+
+    def transport(method, url, body, timeout):
+        if url.endswith("/tags"):
+            return 200, b'{"models":[{"model":"uno"}]}'
+        if url.endswith("/show"):
+            return 200, b'{"capabilities":["completion"]}'
+        assert url.endswith("/chat")
+        calls.append(json.loads(body))
+        response = {
+            "model": "uno",
+            "done": True,
+            "done_reason": "stop",
+            "message": {"role": "assistant", "content": "Hola"},
+        }
+        if len(calls) > 1:
+            response["done_reason"] = reason
+            if count is not None:
+                response["eval_count"] = count
+            response["message"]["content"] = "Texto de prueba"
+        return 200, json.dumps(response).encode()
+
+    f = Fixture(provider=OllamaProvider(_transport=transport))
+    chat = f.chat
+    chat.send("hola")
+    assert not finish(chat).error
+    before = chat.session.messages
+    revision = chat.session.revision
+    reading = f.capture().reading
+    proposal = chat.preview()
+    assert proposal.content == EXPLANATION and proposal.window.history == before
+    assert len(calls) == 1
+    chat.disclosure_consent(proposal, True)
+    notice = finish(chat)
+    with pytest.raises(ConversationBusyError):
+        chat.disclosure_consent(proposal, True)
+    assert len(f.calls) == 1 and len(calls) == 2
+    assert calls[-1] == {
+        "model": proposal.model_id,
+        "stream": False,
+        "options": {"num_predict": 256},
+        "messages": [
+            {"role": "user", "content": "hola"},
+            {"role": "assistant", "content": "Hola"},
+            {"role": "user", "content": proposal.content + proposal.payload.section},
+        ],
+    }
+    assert chat.reading == reading
+    if diagnostic is None:
+        assert notice.phase is ResourcePhase.EXPLAINED and not notice.error
+        assert chat.session.revision == revision + 1
+        assert chat.session.messages[:-2] == before
+        assert [m.content for m in chat.session.messages[-2:]] == [
+            EXPLANATION,
+            "Texto de prueba",
+        ]
+    else:
+        assert notice.phase is ResourcePhase.EXPLANATION_FAILED and notice.error
+        assert diagnostic in notice.text and "Texto de prueba" not in notice.text
+        assert chat.session.messages == before and chat.session.revision == revision
 
 
 @pytest.mark.parametrize(
@@ -441,7 +525,8 @@ def test_window_local_only_and_separate_disclosure(monkeypatch):
         w.explain.invoke()
         settle()
         assert len(f.provider.calls) == 1 and len(previews) == 2
-        assert QUESTION + f.provider.calls[0].context.section in previews[-1]
+        assert EXPLANATION in previews[0]
+        assert EXPLANATION + f.provider.calls[0].context.section in previews[-1]
         assert f.provider.answer in w.transcript.get("1.0", "end")
         assert w.editor.get("1.0", "end-1c") == "otro borrador"
         w.reset.invoke()

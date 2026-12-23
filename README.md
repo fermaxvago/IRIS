@@ -166,10 +166,13 @@ Missing or invalid measurements are marked and stay local. A single reading
 cannot establish a trend or diagnose a slowdown.
 
 If you selected an available model before a complete reading, choose
-**Pedir explicación…** to inspect the destination, question, exact context
-and included history. Only **Autorizar envío** allows that one contextual
-turn. Declining leaves the reading local. An expired proposal or failed
-response adds no turn. A confirmed reply may quote measurements in the
+**Pedir explicación…** to inspect the destination, full question, exact context
+and included history. The preview includes a request to interpret only the
+measurements in one sentence of up to 30 words. Only **Autorizar envío** allows
+that one contextual turn. Declining leaves the reading local. An expired
+proposal or failed response adds no turn. If Ollama reports truncation at
+the 256-token limit, IRIS identifies the cutoff and keeps the reading visible.
+A confirmed reply may quote measurements in the
 temporary chat history. The raw context section is never saved as a turn.
 Starting another request, refreshing models, changing model, resetting or
 closing discards the offer. Closing detaches the window from pending work

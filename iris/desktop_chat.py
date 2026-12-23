@@ -11,6 +11,7 @@ from threading import Thread
 
 from iris.capabilities import CapabilityNotFoundError, SystemResourceObservation
 from iris.intelligence import (
+    MAX_OUTPUT_TOKENS,
     MAX_USER_CHARACTERS,
     ContextBindingError,
     ContextDisclosureProposal,
@@ -159,9 +160,28 @@ def _observe(awareness: ConversationalSystemAwareness) -> Notice:
     )
 
 
-def _turn_notice(session: ConversationSession, result: IntelligenceResult) -> Notice:
+def _turn_notice(
+    session: ConversationSession,
+    result: IntelligenceResult,
+    *,
+    explanation: bool = False,
+) -> Notice:
     if not result.success:
-        return _failure(result.metadata.get("failure_kind"))
+        kind = result.metadata.get("failure_kind")
+        count = result.metadata.get("ollama.eval_count")
+        if (
+            explanation
+            and kind == "incomplete_generation"
+            and result.metadata.get("ollama.done_reason") == "length"
+            and type(count) is int
+            and count == MAX_OUTPUT_TOKENS
+        ):
+            return Notice(
+                f"Ollama alcanzó el límite de {MAX_OUTPUT_TOKENS} tokens antes de terminar. "
+                "La lectura local sigue disponible.",
+                True,
+            )
+        return _failure(kind)
     text = "Respuesta confirmada."
     if session.last_commit_evictions:
         text += f" Turnos antiguos retirados: {session.last_commit_evictions}."
@@ -305,7 +325,12 @@ class DesktopChat:
             or self.reading is None
         ):
             raise ContextBindingError("No hay una lectura disponible para explicar.")
-        proposal = self._awareness.propose(self.session, self._question, self.reading)
+        question = (
+            f"{self._question}\n"
+            "Interpreta la lectura en una frase de hasta 30 palabras. "
+            "Limita la respuesta a los datos medidos."
+        )
+        proposal = self._awareness.propose(self.session, question, self.reading)
         self._proposal = proposal
         self.phase = ResourcePhase.ASK_DISCLOSURE
         return proposal
@@ -333,7 +358,9 @@ class DesktopChat:
             raise ContextBindingError("La propuesta ya no es válida.")
         self.phase = ResourcePhase.EXPLAINING
         self._start(
-            lambda: _turn_notice(session, awareness.send_approved(session, proposal))
+            lambda: _turn_notice(
+                session, awareness.send_approved(session, proposal), explanation=True
+            )
         )
 
     def poll(self) -> Notice | None:
