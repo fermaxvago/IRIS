@@ -4,16 +4,22 @@ from __future__ import annotations
 
 import unicodedata
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from enum import Enum, auto
 from queue import Empty, Queue
 from threading import Thread
 
+from iris.capabilities import CapabilityNotFoundError, SystemResourceObservation
 from iris.intelligence import (
+    MAX_OUTPUT_TOKENS,
     MAX_USER_CHARACTERS,
+    ContextBindingError,
+    ContextDisclosureProposal,
     ConversationalIntelligenceProvider,
     ConversationBusyError,
     ConversationLimitError,
     ConversationSession,
+    IntelligenceResult,
     IntelligenceRuntime,
     ModelCapability,
     ModelDescriptor,
@@ -25,6 +31,8 @@ from iris.intelligence import (
     UnsupportedConversationError,
 )
 from iris.intelligence.providers import OllamaOperationalError
+from iris.intelligence.resource_intent import ResourceIntent, recognize_resource_intent
+from iris.intelligence.system_awareness import ConversationalSystemAwareness
 
 _CONNECTION = "No se pudo conectar con Ollama. Comprueba el servicio y actualiza."
 _TIMEOUT = "Ollama no respondió a tiempo."
@@ -41,12 +49,28 @@ _FAILURES = {
 }
 
 
+class ResourcePhase(Enum):
+    ASK_OBSERVATION = auto()
+    DENIED = auto()
+    OBSERVING = auto()
+    COMPLETE = auto()
+    PARTIAL = auto()
+    OBSERVATION_FAILED = auto()
+    ASK_DISCLOSURE = auto()
+    DECLINED = auto()
+    EXPLAINING = auto()
+    EXPLAINED = auto()
+    EXPLANATION_FAILED = auto()
+
+
 @dataclass(frozen=True)
 class Notice:
     text: str
     error: bool = False
     models: tuple[str, ...] | None = None
     provider_status: str | None = None
+    reading: SystemResourceObservation | None = None
+    phase: ResourcePhase | None = None
 
 
 def _failure(kind: object) -> Notice:
@@ -76,6 +100,8 @@ def _work(operation: Callable[[], Notice], mailbox: Queue[Notice]) -> None:
         notice = Notice("El modelo no admite conversación.", True)
     except ProviderContractError:
         notice = Notice(_PROTOCOL, True)
+    except ContextBindingError:
+        notice = Notice("La propuesta caducó o dejó de corresponder a la sesión.", True)
     except ConversationBusyError:
         notice = Notice(_BUSY, True)
     except ConversationLimitError:
@@ -116,10 +142,46 @@ def _discover(provider: ConversationalIntelligenceProvider) -> Notice:
     )
 
 
-def _send(session: ConversationSession, message: str) -> Notice:
-    result = session.send(message)
+def _observe(awareness: ConversationalSystemAwareness) -> Notice:
+    try:
+        reading = awareness.observe()
+    except CapabilityNotFoundError:
+        return Notice("system.status no está disponible.", True)
+    except Exception:
+        return Notice("Falló la lectura local o los datos no son válidos.", True)
+    if not reading.complete:
+        return Notice(
+            "Lectura parcial. No se enviará al modelo.",
+            reading=reading,
+            phase=ResourcePhase.PARTIAL,
+        )
+    return Notice(
+        "Lectura local completa.", reading=reading, phase=ResourcePhase.COMPLETE
+    )
+
+
+def _turn_notice(
+    session: ConversationSession,
+    result: IntelligenceResult,
+    *,
+    explanation: bool = False,
+) -> Notice:
     if not result.success:
-        return _failure(result.metadata.get("failure_kind"))
+        kind = result.metadata.get("failure_kind")
+        count = result.metadata.get("ollama.eval_count")
+        if (
+            explanation
+            and kind == "incomplete_generation"
+            and result.metadata.get("ollama.done_reason") == "length"
+            and type(count) is int
+            and count == MAX_OUTPUT_TOKENS
+        ):
+            return Notice(
+                f"Ollama alcanzó el límite de {MAX_OUTPUT_TOKENS} tokens antes de terminar. "
+                "La lectura local sigue disponible.",
+                True,
+            )
+        return _failure(kind)
     text = "Respuesta confirmada."
     if session.last_commit_evictions:
         text += f" Turnos antiguos retirados: {session.last_commit_evictions}."
@@ -129,7 +191,14 @@ def _send(session: ConversationSession, message: str) -> Notice:
 class DesktopChat:
     """One window, one explicit model and at most one pending operation."""
 
-    def __init__(self, provider: ConversationalIntelligenceProvider) -> None:
+    def __init__(
+        self,
+        provider: ConversationalIntelligenceProvider,
+        *,
+        awareness_factory: Callable[
+            [], ConversationalSystemAwareness
+        ] = ConversationalSystemAwareness,
+    ) -> None:
         self.provider = provider
         self.runtime = IntelligenceRuntime(ProviderRegistry([provider]))
         self.session: ConversationSession | None = None
@@ -138,10 +207,26 @@ class DesktopChat:
         self.closed = False
         self._mailbox: Queue[Notice] | None = None
         self._discovering = False
+        self._awareness_factory = awareness_factory
+        self.phase: ResourcePhase | None = None
+        self._question = ""
+        self._awareness: ConversationalSystemAwareness | None = None
+        self.reading: SystemResourceObservation | None = None
+        self._proposal: ContextDisclosureProposal | None = None
+
+    def _clear_resource(self) -> None:
+        self.phase = None
+        self._question = ""
+        self.reading = None
+        self._awareness = None
+        self._proposal = None
 
     @property
     def busy(self) -> bool:
-        return self._mailbox is not None
+        return self._mailbox is not None or self.phase in (
+            ResourcePhase.ASK_OBSERVATION,
+            ResourcePhase.ASK_DISCLOSURE,
+        )
 
     @property
     def can_send(self) -> bool:
@@ -169,6 +254,7 @@ class DesktopChat:
 
     def refresh(self) -> None:
         self._idle()
+        self._clear_resource()
         provider = self.provider
         self._start(lambda: _discover(provider))
         self._discovering = True
@@ -179,12 +265,14 @@ class DesktopChat:
         if model not in self.models:
             raise ModelNotFoundError()
         if self.session is None or self.session.model_id != model:
+            self._clear_resource()
             self.session = ConversationSession(
                 self.runtime, provider_id=self.provider.provider_id, model_id=model
             )
 
     def reset(self) -> None:
         self._idle()
+        self._clear_resource()
         if self.session is not None:
             self.session.reset()
 
@@ -193,14 +281,87 @@ class DesktopChat:
         if self.session is not None:
             self.session.set_continuity(enabled)
 
-    def send(self, message: str) -> None:
+    def send(self, message: str) -> ResourceIntent:
         self._idle()
+        if not message.strip() or len(message) > MAX_USER_CHARACTERS:
+            raise ValueError("Mensaje vacío o demasiado largo.")
+        intent = recognize_resource_intent(message)
+        self._clear_resource()
+        if intent is ResourceIntent.MATCH:
+            self._question = message
+            self.phase = ResourcePhase.ASK_OBSERVATION
+            return intent
+        if intent is not ResourceIntent.NO_MATCH:
+            return intent
         session = self.session
         if session is None or not self.can_send:
             raise ModelUnavailableError()
-        if not message.strip() or len(message) > MAX_USER_CHARACTERS:
-            raise ValueError("Mensaje vacío o demasiado largo.")
-        self._start(lambda: _send(session, message))
+        self._start(lambda: _turn_notice(session, session.send(message)))
+        return intent
+
+    def observation_consent(self, approved: bool) -> None:
+        if self.phase is not ResourcePhase.ASK_OBSERVATION:
+            raise ConversationBusyError("No hay consulta pendiente.")
+        if approved is not True:
+            self._clear_resource()
+            self.phase = ResourcePhase.DENIED
+            return
+        self.phase = ResourcePhase.OBSERVING
+        try:
+            awareness = self._awareness = self._awareness_factory()
+        except Exception:
+            self._clear_resource()
+            self.phase = ResourcePhase.OBSERVATION_FAILED
+            return
+        self._start(lambda: _observe(awareness))
+
+    def preview(self) -> ContextDisclosureProposal:
+        self._idle()
+        if (
+            self.phase is not ResourcePhase.COMPLETE
+            or self._awareness is None
+            or self.session is None
+            or not self.can_send
+            or self.reading is None
+        ):
+            raise ContextBindingError("No hay una lectura disponible para explicar.")
+        question = (
+            f"{self._question}\n"
+            "Interpreta la lectura en una frase de hasta 30 palabras. "
+            "Limita la respuesta a los datos medidos."
+        )
+        proposal = self._awareness.propose(self.session, question, self.reading)
+        self._proposal = proposal
+        self.phase = ResourcePhase.ASK_DISCLOSURE
+        return proposal
+
+    def disclosure_consent(
+        self, proposal: ContextDisclosureProposal, approved: bool
+    ) -> None:
+        if self.phase is not ResourcePhase.ASK_DISCLOSURE:
+            raise ConversationBusyError("No hay propuesta pendiente.")
+        awareness, session = self._awareness, self.session
+        pending = self._proposal
+        self._proposal = self._awareness = None
+        self._question = ""
+        if approved is not True:
+            self.phase = ResourcePhase.DECLINED
+            return
+        if (
+            proposal is not pending
+            or awareness is None
+            or session is None
+            or session is not proposal.session
+            or session.model_id not in self.models
+        ):
+            self.phase = ResourcePhase.EXPLANATION_FAILED
+            raise ContextBindingError("La propuesta ya no es válida.")
+        self.phase = ResourcePhase.EXPLAINING
+        self._start(
+            lambda: _turn_notice(
+                session, awareness.send_approved(session, proposal), explanation=True
+            )
+        )
 
     def poll(self) -> Notice | None:
         if self._mailbox is None:
@@ -210,6 +371,20 @@ class DesktopChat:
         except Empty:
             return None
         self._mailbox = None
+        if self.phase is ResourcePhase.OBSERVING:
+            self.reading = notice.reading
+            self.phase = notice.phase or ResourcePhase.OBSERVATION_FAILED
+            if self.phase is not ResourcePhase.COMPLETE or not self.can_send:
+                self._awareness = None
+                self._question = ""
+            return replace(notice, phase=self.phase)
+        if self.phase is ResourcePhase.EXPLAINING:
+            self.phase = (
+                ResourcePhase.EXPLANATION_FAILED
+                if notice.error
+                else ResourcePhase.EXPLAINED
+            )
+            notice = replace(notice, phase=self.phase)
         if self._discovering:
             self._discovering = False
             self.models = notice.models or ()
@@ -224,5 +399,6 @@ class DesktopChat:
 
     def close(self) -> None:
         self.closed = True
+        self._clear_resource()
         self._mailbox = None
         self.session = None

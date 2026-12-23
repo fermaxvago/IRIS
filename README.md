@@ -67,7 +67,7 @@ These components have different entry points and evidence:
 
 | Capability | Current access | Evidence and boundary |
 | --- | --- | --- |
-| System status | `estado` in the terminal; consent-gated CPU/RAM consultation and comparison in `chat` | Production CLI paths and controlled tests; a reading is not permission to disclose it to a model. |
+| System status | `estado` in the terminal, CPU/RAM consultation in Windows desktop and `chat`, comparison in `chat` | Desktop and conversational readings require consent. Sharing measurements with a model requires a separate decision. |
 | Local conversation | Windows desktop, `chat --model` or `chat --select` | The interfaces share the conversation runtime. Physical inference requires a running Ollama service and a compatible installed model. |
 | Conceptual Planning | `planificar` with an explicit objective or registered strategy | Production CLI and installed-entry tests; three built-in strategies produce proposed steps, not completed work. |
 | PlanRun control and execution composition | Internal caller-driven Python interfaces | Source and controlled tests establish bounded decisions and single-step mechanisms; the conversational CLI does not create PlanRuns or execute plans. |
@@ -141,7 +141,7 @@ editor. A failure leaves it there for manual correction or resubmission.
 Only confirmed pairs appear in the transcript. Changing models starts a fresh
 session. **Reiniciar sesión** clears the draft and conversation.
 
-Ollama receives the message and bounded recent turns, even with continuity
+For ordinary chat, Ollama receives the message and bounded recent turns, even with continuity
 off. **Continuidad** starts off and controls permission to retire older pairs
 on a successful turn. Declining keeps them. IRIS reports how many pairs were
 removed. Limits are 2,000 input characters, eight previous turns, 6,000
@@ -150,6 +150,33 @@ automatic retries or extra context. Closing discards this window's session
 without waiting for the provider. A submitted request may still finish there.
 IRIS does not save the chat to disk. Model text cannot trigger commands,
 resource observations or tools in this interface.
+
+#### Check CPU and RAM on Windows
+
+Type **Revisa mi CPU y RAM** and press Enter. No model selection or
+inference is required for this local check. IRIS recognizes a small set of
+Spanish requests. A broad request such as **Revisa mi equipo** prompts for
+clarification. Other messages follow ordinary chat when a model is selected.
+
+The first dialog asks permission for one read-only `system.status` snapshot
+of this computer. Declining or closing it ends the request. The existing tool
+collects general system status locally. Its structured result shows CPU use,
+used and total RAM in GiB and capture time in UTC in a separate panel.
+Missing or invalid measurements are marked and stay local. A single reading
+cannot establish a trend or diagnose a slowdown.
+
+If you selected an available model before a complete reading, choose
+**Pedir explicación…** to inspect the destination, full question, exact context
+and included history. The preview includes a request to interpret only the
+measurements in one sentence of up to 30 words. Only **Autorizar envío** allows
+that one contextual turn. Declining leaves the reading local. An expired
+proposal or failed response adds no turn. If Ollama reports truncation at
+the 256-token limit, IRIS identifies the cutoff and keeps the reading visible.
+A confirmed reply may quote measurements in the
+temporary chat history. The raw context section is never saved as a turn.
+Starting another request, refreshing models, changing model, resetting or
+closing discards the offer. Closing detaches the window from pending work
+without guaranteeing cancellation. There is no monitoring or automatic retry.
 
 #### Build the Windows folder
 
