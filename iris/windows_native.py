@@ -36,8 +36,8 @@ class NativeWindows:
             raise OSError("Windows required")
         if self._user is not None:
             return
-        self._user = ctypes.WinDLL("user32", use_last_error=True)
-        self._kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        self._user = ctypes.__dict__["WinDLL"]("user32", use_last_error=True)
+        self._kernel = ctypes.__dict__["WinDLL"]("kernel32", use_last_error=True)
         u = self._user
         u.GetWindowThreadProcessId.argtypes = [
             wintypes.HWND,
@@ -87,7 +87,7 @@ class NativeWindows:
             return "notepad"
         # Match OS-protected package installations, not executable basenames.
         buf = ctypes.create_unicode_buffer(32768)
-        shell = ctypes.WinDLL("shell32", use_last_error=True)
+        shell = ctypes.__dict__["WinDLL"]("shell32", use_last_error=True)
         if shell.SHGetFolderPathW(None, 0x26, None, 0, buf) != 0:
             return None
         root = Path(buf.value) / "WindowsApps"
@@ -157,7 +157,7 @@ class NativeWindows:
         visited = 0
         limited = False
         failed = False
-        callback_type = ctypes.WINFUNCTYPE(
+        callback_type = ctypes.__dict__.get("WINFUNCTYPE", ctypes.CFUNCTYPE)(
             wintypes.BOOL, wintypes.HWND, wintypes.LPARAM
         )
 
