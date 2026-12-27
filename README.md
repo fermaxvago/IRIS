@@ -178,6 +178,41 @@ Starting another request, refreshing models, changing model, resetting or
 closing discards the offer. Closing detaches the window from pending work
 without guaranteeing cancellation. There is no monitoring or automatic retry.
 
+#### Bounded Windows actions
+
+The desktop accepts **Abre calculadora** and **Abre bloc de notas** without
+model selection. Canonical targets are `calculator` and `notepad`.
+The launch uses fixed Windows paths and reports a dispatched request.
+Windows may activate or restore an existing application session.
+
+**Lista ventanas** asks permission for one local inventory of up to 20
+verified Calculator/Notepad top-level windows. It examines at most 256 handles
+and stops enumeration after a one-second budget checked between candidates.
+Other applications and inaccessible, owned, disabled or IRIS windows are excluded.
+Hosted windows whose owner is `ApplicationFrameHost.exe` are also excluded;
+opening Calculator does not guarantee that its window can be listed or closed.
+Titles remain local and are presentation data only.
+
+**Cierra ventana** requires a selection from that inventory and a separate
+confirmation. References and approvals expire after 120 seconds. The capability
+validates a process-local opaque, single-use permit bound to operation, exact
+reference and inventory generation. Trusted UI code issues the permit after
+approval. This boundary does not protect against arbitrary malicious Python
+code already executing inside IRIS.
+
+Immediately before one WM_CLOSE request, IRIS checks HWND, PID, process creation
+time, thread, class, verified executable path and application policy again.
+These checks cannot eliminate concurrent Windows handle reuse between inspection
+and dispatch. A matching tuple does not establish uninterrupted window lifetime.
+IRIS reports dispatched, rejected, mismatched, no-longer-observed or indeterminate
+effects. Disappearance does not prove that work was saved. Save dialogs remain
+under application/user control. There is no forced termination or automatic retry.
+
+Local action results are separate from confirmed conversation history. Reset,
+model changes and window closure invalidate pending references and approvals.
+Closing IRIS cannot guarantee cancellation of an operation already in flight.
+No model output invokes these capabilities and no window inventory is persisted.
+
 #### Build the Windows folder
 
 From a clean checkout on Windows x64 with CPython 3.13 and Tcl/Tk, build

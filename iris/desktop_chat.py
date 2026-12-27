@@ -9,7 +9,18 @@ from enum import Enum, auto
 from queue import Empty, Queue
 from threading import Thread
 
-from iris.capabilities import CapabilityNotFoundError, SystemResourceObservation
+from iris.capabilities import (
+    CapabilityInput,
+    CapabilityNotFoundError,
+    SystemResourceObservation,
+)
+from iris.capabilities.windows_actions import (
+    ActionProposal,
+    Effect,
+    WindowReference,
+    WindowsActions,
+    WindowsOutcome,
+)
 from iris.intelligence import (
     MAX_OUTPUT_TOKENS,
     MAX_USER_CHARACTERS,
@@ -33,6 +44,8 @@ from iris.intelligence import (
 from iris.intelligence.providers import OllamaOperationalError
 from iris.intelligence.resource_intent import ResourceIntent, recognize_resource_intent
 from iris.intelligence.system_awareness import ConversationalSystemAwareness
+from iris.windows_intent import WindowsIntent, recognize_windows
+from iris.windows_native import NativeWindows
 
 _CONNECTION = "No se pudo conectar con Ollama. Comprueba el servicio y actualiza."
 _TIMEOUT = "Ollama no respondió a tiempo."
@@ -71,6 +84,31 @@ class Notice:
     provider_status: str | None = None
     reading: SystemResourceObservation | None = None
     phase: ResourcePhase | None = None
+    windows: WindowsOutcome | None = None
+
+
+def _windows_notice(result: WindowsOutcome) -> Notice:
+    labels = {
+        Effect.CONFIRMED: "Lista local verificada de Calculadora y Bloc de notas.",
+        Effect.DISPATCHED: "Solicitud enviada a Windows. El efecto no está confirmado.",
+        Effect.BLOCKED: "Operación bloqueada. El permiso caducó o dejó de corresponder.",
+        Effect.MISMATCH: "La ventana cambió o ya no es verificable. No se solicitó el cierre.",
+        Effect.FAILED: "Windows rechazó la solicitud o la aplicación no está disponible.",
+        Effect.ABSENT: "El objetivo ya no se observa. Esto no demuestra que se guardó el trabajo.",
+        Effect.INDETERMINATE: "Resultado indeterminado. Comprueba la aplicación.",
+        Effect.DENIED: "Operación cancelada. No se enviará ninguna solicitud.",
+    }
+    return Notice(
+        labels[result.effect],
+        result.effect
+        in {
+            Effect.BLOCKED,
+            Effect.MISMATCH,
+            Effect.FAILED,
+            Effect.INDETERMINATE,
+        },
+        windows=result,
+    )
 
 
 def _failure(kind: object) -> Notice:
@@ -198,6 +236,7 @@ class DesktopChat:
         awareness_factory: Callable[
             [], ConversationalSystemAwareness
         ] = ConversationalSystemAwareness,
+        windows_actions: WindowsActions | None = None,
     ) -> None:
         self.provider = provider
         self.runtime = IntelligenceRuntime(ProviderRegistry([provider]))
@@ -213,6 +252,57 @@ class DesktopChat:
         self._awareness: ConversationalSystemAwareness | None = None
         self.reading: SystemResourceObservation | None = None
         self._proposal: ContextDisclosureProposal | None = None
+        self.windows_actions = windows_actions or WindowsActions(NativeWindows())
+        self.window_rows: tuple[WindowReference, ...] = ()
+        self.action_proposal: ActionProposal | None = None
+        self.selecting_window = False
+        self._local_running: str | None = None
+        self.windows_outcome: WindowsOutcome | None = None
+
+    def _clear_windows(self) -> None:
+        self.windows_actions.invalidate()
+        self.window_rows = ()
+        self.action_proposal = None
+        self.selecting_window = False
+        self.windows_outcome = None
+
+    def select_window(self, reference: WindowReference) -> ActionProposal:
+        if self.closed or not self.selecting_window:
+            raise ValueError("No hay selección pendiente.")
+        self.selecting_window = False
+        self.action_proposal = self.windows_actions.propose("window.close", reference)
+        return self.action_proposal
+
+    def action_consent(self, approved: bool) -> Notice | None:
+        proposal = self.action_proposal
+        if self.closed or (proposal is None and not self.selecting_window):
+            raise ValueError("No hay operación pendiente.")
+        self.selecting_window = False
+        self.action_proposal = None
+        if approved is not True or proposal is None:
+            self.windows_actions.deny()
+            return _windows_notice(
+                WindowsOutcome(
+                    proposal.operation if proposal else "window.close", Effect.DENIED
+                )
+            )
+        try:
+            permit = self.windows_actions.approve(proposal)
+        except ValueError:
+            return _windows_notice(WindowsOutcome(proposal.operation, Effect.BLOCKED))
+        self._local_running = proposal.operation
+
+        def execute() -> Notice:
+            result = self.windows_actions.runtime.execute(
+                proposal.operation,
+                CapabilityInput({"proposal": proposal, "permit": permit}),
+            )
+            if not isinstance(result.output, WindowsOutcome):
+                raise ValueError("invalid Windows outcome")
+            return _windows_notice(result.output)
+
+        self._start(execute)
+        return None
 
     def _clear_resource(self) -> None:
         self.phase = None
@@ -223,9 +313,15 @@ class DesktopChat:
 
     @property
     def busy(self) -> bool:
-        return self._mailbox is not None or self.phase in (
-            ResourcePhase.ASK_OBSERVATION,
-            ResourcePhase.ASK_DISCLOSURE,
+        return (
+            self._mailbox is not None
+            or self.action_proposal is not None
+            or self.selecting_window
+            or self.phase
+            in (
+                ResourcePhase.ASK_OBSERVATION,
+                ResourcePhase.ASK_DISCLOSURE,
+            )
         )
 
     @property
@@ -254,6 +350,7 @@ class DesktopChat:
 
     def refresh(self) -> None:
         self._idle()
+        self._clear_windows()
         self._clear_resource()
         provider = self.provider
         self._start(lambda: _discover(provider))
@@ -265,6 +362,7 @@ class DesktopChat:
         if model not in self.models:
             raise ModelNotFoundError()
         if self.session is None or self.session.model_id != model:
+            self._clear_windows()
             self._clear_resource()
             self.session = ConversationSession(
                 self.runtime, provider_id=self.provider.provider_id, model_id=model
@@ -272,6 +370,7 @@ class DesktopChat:
 
     def reset(self) -> None:
         self._idle()
+        self._clear_windows()
         self._clear_resource()
         if self.session is not None:
             self.session.reset()
@@ -281,10 +380,28 @@ class DesktopChat:
         if self.session is not None:
             self.session.set_continuity(enabled)
 
-    def send(self, message: str) -> ResourceIntent:
+    def send(self, message: str) -> ResourceIntent | WindowsIntent:
         self._idle()
         if not message.strip() or len(message) > MAX_USER_CHARACTERS:
             raise ValueError("Mensaje vacío o demasiado largo.")
+        command = recognize_windows(message)
+        if command.intent is WindowsIntent.CLOSE:
+            self._clear_resource()
+            self.selecting_window = True
+            return command.intent
+        self._clear_windows()
+        if command.intent is not WindowsIntent.NONE:
+            self._clear_resource()
+            if command.intent is WindowsIntent.OPEN:
+                self.action_proposal = self.windows_actions.propose(
+                    "application.open", command.application
+                )
+                self.action_consent(
+                    True
+                )  # Exact affirmative user command authorizes this bounded launch.
+            elif command.intent is WindowsIntent.LIST:
+                self.action_proposal = self.windows_actions.propose("window.list")
+            return command.intent
         intent = recognize_resource_intent(message)
         self._clear_resource()
         if intent is ResourceIntent.MATCH:
@@ -371,6 +488,14 @@ class DesktopChat:
         except Empty:
             return None
         self._mailbox = None
+        if self._local_running is not None:
+            outcome = notice.windows or WindowsOutcome(
+                self._local_running, Effect.INDETERMINATE
+            )
+            self._local_running = None
+            self.windows_outcome = outcome
+            self.window_rows = outcome.windows
+            return _windows_notice(outcome)
         if self.phase is ResourcePhase.OBSERVING:
             self.reading = notice.reading
             self.phase = notice.phase or ResourcePhase.OBSERVATION_FAILED
@@ -399,6 +524,10 @@ class DesktopChat:
 
     def close(self) -> None:
         self.closed = True
+        self.windows_actions.invalidate(close=True)
+        self.window_rows = ()
+        self.action_proposal = None
+        self.selecting_window = False
         self._clear_resource()
         self._mailbox = None
         self.session = None
