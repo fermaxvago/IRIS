@@ -7,6 +7,7 @@ import unicodedata
 from tkinter import messagebox, ttk
 
 from iris.capabilities import SystemResourceObservation
+from iris.capabilities.windows_actions import WindowReference
 from iris.desktop_chat import DesktopChat, Notice, ResourcePhase
 from iris.intelligence import (
     MAX_USER_CHARACTERS,
@@ -16,6 +17,7 @@ from iris.intelligence import (
 )
 from iris.intelligence.providers import OllamaProvider
 from iris.intelligence.resource_intent import ResourceIntent
+from iris.windows_intent import WindowsIntent
 
 INK = "#14283d"
 TEAL = "#006d66"
@@ -104,6 +106,45 @@ def _disclosure_dialog(root: tk.Tk, proposal: ContextDisclosureProposal) -> bool
     deny.focus_set()
     root.wait_window(dialog)
     return approved
+
+
+def _select_window_dialog(
+    root: tk.Tk, rows: tuple[WindowReference, ...]
+) -> WindowReference | None:
+    dialog = tk.Toplevel(root)
+    dialog.title("Seleccionar una ventana para cerrar")
+    dialog.transient(root)
+    selected = None
+    frame = ttk.Frame(dialog, padding=16)
+    frame.pack(fill="both", expand=True)
+    ttk.Label(
+        frame,
+        text="Solo Calculadora y Bloc de notas verificados. Referencias temporales.",
+    ).pack()
+    listing = tk.Listbox(
+        frame, width=70, height=min(12, max(3, len(rows))), exportselection=False
+    )
+    listing.pack(fill="both", expand=True, pady=10)
+    for row in rows:
+        listing.insert(
+            "end",
+            f"{row.number} · {row.identity.application} · {_display(row.identity.title)}",
+        )
+
+    def choose() -> None:
+        nonlocal selected
+        indexes = listing.curselection()  # type: ignore[no-untyped-call]
+        if len(indexes) == 1:
+            selected = rows[indexes[0]]
+            dialog.destroy()
+
+    ttk.Button(frame, text="Seleccionar", command=choose).pack(side="right")
+    ttk.Button(frame, text="Cancelar", command=dialog.destroy).pack(side="right")
+    dialog.bind("<Escape>", lambda e: dialog.destroy())
+    dialog.grab_set()
+    listing.focus_set()
+    root.wait_window(dialog)
+    return selected
 
 
 def _style(root: tk.Tk) -> None:
@@ -261,6 +302,9 @@ class Window:
         )
         self.explain.grid(row=0, column=1, padx=(8, 0))
         self.local.grid_remove()
+        self.window_list = ttk.Label(card, foreground=INK, wraplength=650)
+        self.window_list.grid(row=3, column=0, columnspan=2, sticky="ew", padx=10)
+        self.window_list.grid_remove()
 
         panel = ttk.Frame(root, padding=(22, 10, 22, 14))
         panel.grid(row=3, column=0, sticky="ew")
@@ -380,7 +424,9 @@ class Window:
         self.model.set(session.model_id if session else "Selecciona un modelo")
         self.refresh.configure(state="disabled" if busy else "normal")
         self.reset.configure(
-            state="disabled" if busy or not (session or self.chat.reading) else "normal"
+            state="disabled"
+            if busy or not (session or self.chat.reading or self.chat.window_rows)
+            else "normal"
         )
         self.policy.configure(
             text="Continuidad: sí"
@@ -390,6 +436,17 @@ class Window:
         )
         self.editor.configure(state="disabled" if busy else "normal")
         self._enable_send()
+        if self.chat.window_rows:
+            self.window_list.configure(
+                text="Ventanas locales · referencias válidas durante 120 s\n"
+                + "\n".join(
+                    f"{r.number} · {r.identity.application} · {_display(r.identity.title)}"
+                    for r in self.chat.window_rows
+                )
+            )
+            self.window_list.grid()
+        else:
+            self.window_list.grid_remove()
         if self.chat.reading:
             self.metrics.configure(text=_reading_text(self.chat.reading))
             self.local.grid()
@@ -403,7 +460,9 @@ class Window:
 
     def _wait(self, sending: bool) -> None:
         self._update(
-            "Consultando CPU y RAM…"
+            "Operación local de Windows en curso…"
+            if self.chat._local_running is not None
+            else "Consultando CPU y RAM…"
             if self.chat.phase is ResourcePhase.OBSERVING
             else "Generando explicación…"
             if self.chat.phase is ResourcePhase.EXPLAINING
@@ -423,6 +482,16 @@ class Window:
         self._timer = None
         self.progress.stop()
         self.progress.configure(mode="determinate", value=0)
+        if notice.windows is not None:
+            text = notice.text
+            if notice.windows.limited:
+                text += " Lista limitada por tiempo o cantidad."
+            if notice.windows.operation == "window.list" and not notice.windows.windows:
+                text += " No hay ventanas verificadas disponibles."
+            self._update(text, notice.error)
+            self.editor.delete("1.0", "end")
+            self.editor.focus_set()
+            return
         if notice.phase is ResourcePhase.EXPLANATION_FAILED:
             notice = Notice("Explicación sin confirmar. " + notice.text, True)
         elif notice.phase is ResourcePhase.EXPLAINED:
@@ -468,7 +537,9 @@ class Window:
         self.editor.focus_set()
 
     def _reset(self) -> None:
-        if self.chat.busy or not (self.chat.session or self.chat.reading):
+        if self.chat.busy or not (
+            self.chat.session or self.chat.reading or self.chat.window_rows
+        ):
             return
         if messagebox.askyesno(
             "Reiniciar sesión",
@@ -518,6 +589,9 @@ class Window:
                     True,
                 )
             else:
+                if isinstance(intent, WindowsIntent):
+                    self._windows_request(intent)
+                    return "break"
                 if intent in (
                     ResourceIntent.AMBIGUOUS,
                     ResourceIntent.CLARIFY_LOCAL_RESOURCE,
@@ -549,6 +623,63 @@ class Window:
                         return "break"
                 self._wait(True)
         return "break"
+
+    def _windows_request(self, intent: WindowsIntent) -> None:
+        if intent is WindowsIntent.CLARIFY:
+            self._update(
+                "Solicitud sin ejecutar. Usa «Abre calculadora», «Abre bloc de notas», «Lista ventanas» o «Cierra ventana»."
+            )
+            return
+        if intent is WindowsIntent.OPEN:
+            self._wait(False)
+            return
+        if intent is WindowsIntent.LIST:
+            self._update("Esperando permiso para enumerar ventanas.")
+            approved = messagebox.askyesno(
+                "Lista local de ventanas",
+                "¿Permites observar una vez hasta 20 ventanas verificadas de Calculadora y Bloc de notas? "
+                "Los títulos se mostrarán localmente y no se enviarán al modelo.",
+                parent=self.root,
+                default="no",
+            )
+        else:
+            if not self.chat.window_rows:
+                self.chat.action_consent(False)
+                self._update(
+                    "Primero solicita «Lista ventanas» y autoriza la observación."
+                )
+                return
+            self._update("Selecciona una única ventana.")
+            selected = _select_window_dialog(self.root, self.chat.window_rows)
+            if self.chat.closed:
+                return
+            if selected is None:
+                notice = self.chat.action_consent(False)
+                assert notice is not None
+                self._update(notice.text)
+                return
+            try:
+                self.chat.select_window(selected)
+            except ValueError:
+                self.chat.windows_actions.deny()
+                self._update("La selección caducó. Solicita otra lista.", True)
+                return
+            approved = messagebox.askyesno(
+                "Cerrar una ventana",
+                f"¿Solicitar el cierre normal de la ventana {selected.number} de {selected.identity.application}?\n"
+                f"{_display(selected.identity.title)}\n\n"
+                "La aplicación decide si debe guardar. IRIS no descartará ni confirmará diálogos. "
+                "La identidad se volverá a comprobar antes del envío.",
+                parent=self.root,
+                default="no",
+            )
+        if self.chat.closed:
+            return
+        notice = self.chat.action_consent(approved)
+        if notice is not None:
+            self._update(notice.text, notice.error)
+        else:
+            self._wait(False)
 
     def _explain(self) -> None:
         if self.chat.busy or self.chat.phase is not ResourcePhase.COMPLETE:
