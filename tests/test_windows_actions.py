@@ -152,6 +152,23 @@ def test_bad_or_unbounded_list_fails_closed(values):
     assert not result.output.windows
 
 
+def test_native_enumeration_reaches_verified_window_after_256_handles(monkeypatch):
+    native = NativeWindows()
+    monkeypatch.setattr(native, "_load", lambda: None)
+
+    def enumerate_windows(callback, unused):
+        for hwnd in range(1, 401):
+            if not callback(hwnd, 0):
+                return False
+        return True
+
+    native._user = SimpleNamespace(EnumWindows=enumerate_windows)
+    monkeypatch.setattr(native, "inspect", lambda hwnd: WINDOW if hwnd == 300 else None)
+    values, limited = native.enumerate()
+    assert values == (WINDOW,)
+    assert limited is False
+
+
 @pytest.mark.parametrize(
     "reason",
     [

@@ -186,8 +186,8 @@ The launch uses fixed Windows paths and reports a dispatched request.
 Windows may activate or restore an existing application session.
 
 **Lista ventanas** asks permission for one local inventory of up to 20
-verified Calculator/Notepad top-level windows. It examines at most 256 handles
-and stops enumeration after a one-second budget checked between candidates.
+verified Calculator/Notepad top-level windows. It examines at most 1,024 handles
+within a one-second budget checked between candidates.
 Other applications and inaccessible, owned, disabled or IRIS windows are excluded.
 Hosted windows whose owner is `ApplicationFrameHost.exe` are also excluded;
 opening Calculator does not guarantee that its window can be listed or closed.

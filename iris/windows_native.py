@@ -165,7 +165,7 @@ class NativeWindows:
             nonlocal visited, limited, failed
             visited += 1
             if (
-                visited > 256
+                visited > 1024
                 or len(values) >= MAX_WINDOWS
                 or time.monotonic() - started >= 1.0
             ):
